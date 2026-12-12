@@ -1,4 +1,5 @@
 #include "thumbnails.h"
+#include "avif.h"
 #include "foldermodel.h"
 #include "mounter.h"
 
@@ -10,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QHash>
 #include <QPainter>
 #include <QStringDecoder>
 #include <QDirIterator>
@@ -147,6 +149,42 @@ bool run(QProcess &process, const QString &program, const QStringList &args, int
             return false;
     }
     return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+}
+
+// Where a decoder command lives, found once and checked to still be there.
+QString toolPath(const char *name) {
+    static std::mutex mutex;
+    static QHash<QString, QString> paths;
+    const QString key = QString::fromLatin1(name);
+    std::lock_guard lock(mutex);
+    QString &path = paths[key];
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        path = QStandardPaths::findExecutable(key);
+    return path;
+}
+
+// A picture Qt can't read, drawn by ffmpeg at `pixels` on its longest side.
+// ffmpeg writes a PPM: PNG's compression alone made avifdec take 300 ms for
+// a 1920×1050 wallpaper against 80 ms here.
+QImage ffmpegPicture(const QString &ffmpeg, const QString &path, int pixels, int patience,
+                     const std::function<bool()> &stop) {
+    QTemporaryDir scratch;
+    if (!scratch.isValid())
+        return {};
+    const QString output = scratch.filePath("frame.ppm");
+    // Never larger than the picture itself, and never past what a hostile
+    // header claims: 100 megapixels is beyond 8K, and past every camera.
+    const QString scale = QStringLiteral("scale=min(iw\\,%1):min(ih\\,%1):force_original_aspect_ratio=decrease")
+                              .arg(qBound(1, pixels, 100'000'000));
+    QProcess process;
+    process.setStandardInputFile(QProcess::nullDevice());
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    if (!run(process, ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
+                               "-vf", scale, "-frames:v", "1", "-f", "image2", "-c:v", "ppm", output},
+             patience, stop))
+        return {};
+    return QImage(output);
 }
 
 } // namespace
@@ -341,8 +379,17 @@ QImage Thumbnails::sharp(const QString &path, const QString &mime, int pixels, b
         return {};
     QImageReader reader(path);
     reader.setAutoTransform(true);
-    if (!reader.canRead())
+    if (!reader.canRead()) {
+        // A picture Qt can't read: draw it at the size asked for through the
+        // same readers, rather than settling for a thumbnail.
+        bool attempted = false;
+        if (const QImage image = generate(path, mime, pixels, attempted, stop); !image.isNull()) {
+            *fresh = true;
+            cacheSharpInMemory(path, pixels, modified, image);
+            return image;
+        }
         return load(path, mime, 1024, stop);
+    }
     const QSize full = reader.size();
     // Small enough already: read as it is, quickly, and not kept.
     const bool small = full.isValid() && full.width() <= pixels && full.height() <= pixels;
@@ -487,7 +534,8 @@ QImage Thumbnails::generate(const QString &path, const QString &mime, int pixels
     if (stop && stop())
         return {};
     // Common photo formats decode fastest in-process; anything Qt can't read
-    // (HEIC, JPEG XL) falls through to the installed thumbnailers.
+    // (AVIF, HEIC, JPEG XL) falls through to libavif, ffmpeg or the installed
+    // thumbnailers.
     if (mime.startsWith("image/")) {
         QImageReader reader(path);
         reader.setAutoTransform(true);
@@ -507,6 +555,50 @@ QImage Thumbnails::generate(const QString &path, const QString &mime, int pixels
     }
     if (stop && stop())
         return {};
+    // Qt has no AVIF, HEIC or JPEG XL decoder, and the thumbnailer a system
+    // declares for them may not have one either. libavif reads AVIF
+    // in-process when the build has it, about 10 ms for a pane-sized
+    // picture; ffmpeg reads the rest, and AVIF too if libavif is missing.
+    const bool avif = mime == QLatin1String("image/avif");
+    const bool external = avif || mime == QLatin1String("image/heic") || mime == QLatin1String("image/heif")
+                          || mime == QLatin1String("image/jxl");
+    if (external) {
+        if (avif && Avif::available()) {
+            attempted = true;
+            if (const QImage image = Avif::decode(path, pixels); !image.isNull())
+                return image;
+        }
+        const QString ffmpeg = toolPath("ffmpeg");
+        if (!ffmpeg.isEmpty()) {
+            attempted = true;
+            if (const QImage image = ffmpegPicture(ffmpeg, path, pixels, m_patience, stop); !image.isNull())
+                return image;
+        }
+        // Without ffmpeg, libavif's own command still draws AVIF, slower.
+        if (avif) {
+            const QString avifdec = toolPath("avifdec");
+            if (!avifdec.isEmpty()) {
+                attempted = true;
+                QTemporaryDir scratch;
+                if (!scratch.isValid())
+                    return {};
+                const QString output = scratch.filePath("frame.png");
+                QProcess process;
+                // Discard stdio, as pdfPage does: warnings never fill a pipe
+                // nobody reads.
+                process.setStandardInputFile(QProcess::nullDevice());
+                process.setStandardOutputFile(QProcess::nullDevice());
+                process.setStandardErrorFile(QProcess::nullDevice());
+                if (run(process, avifdec, {"--size-limit", "100000000", "--dimension-limit", "32768",
+                                           path, output}, m_patience, stop)) {
+                    QImage image(output);
+                    if (!image.isNull() && (image.width() > pixels || image.height() > pixels))
+                        image = image.scaled(pixels, pixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    return image;
+                }
+            }
+        }
+    }
     const QString command = thumbnailerFor(mime);
     if (!command.isEmpty()) {
         attempted = true;
@@ -653,8 +745,9 @@ void Thumbnails::remember(QImage image, const QString &path, int size, const QDa
 
 // Markers say which round of thumbnailing failed: ones from before a fix
 // (round 2: files on other machines; round 3: names holding a %, helpers
-// that never started, camera RAW) are tried again once.
-static const QString failedRound = QStringLiteral("3");
+// that never started, camera RAW) are tried again once. Round 4 reads AVIF
+// itself, so the AVIF pictures round 3 gave up on are made again.
+static const QString failedRound = QStringLiteral("4");
 
 void Thumbnails::rememberFailure(const QString &path, const QDateTime &modified) const {
     QImage marker(1, 1, QImage::Format_ARGB32);

@@ -284,8 +284,16 @@ ApplicationWindow {
             }
             function showStill() {
                 headStart.stop()
-                if (previewer.viewer === "image")
-                    still.source = previewer.url
+                if (previewer.viewer === "image") {
+                    const item = previewer.item
+                    if (!item.path)
+                        return
+                    // Qt reads the common pictures straight from the file;
+                    // one it can't (AVIF) comes through Folio's reader at
+                    // about the size the window shows.
+                    still.source = previewer.nativeImage !== false ? previewer.url
+                        : Format.sharp(item.path, item.mime, Math.min(4096, Math.max(1024, Math.ceil(Math.max(flick.width, flick.height) * Screen.devicePixelRatio))), item.modified)
+                }
             }
 
             contentWidth: Math.max(width, natural.width * zoom)
