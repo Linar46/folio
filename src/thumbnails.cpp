@@ -163,28 +163,82 @@ QString toolPath(const char *name) {
     return path;
 }
 
+// ffmpeg writes a PAM, whose text header and raw pixels are read here: RGBA
+// so a transparent HEIC or JPEG XL keeps its alpha, where PPM would make it
+// opaque. An opaque RGBA picture is turned back into three bytes a pixel so
+// it's kept as a JPEG.
+QImage pamPicture(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    int width = 0, height = 0, depth = 0, maxval = 0;
+    bool ended = false;
+    for (int lines = 0; lines < 32 && !ended; ++lines) {
+        const QByteArray line = file.readLine(256);
+        if (line.isEmpty())
+            return {};
+        if (line.startsWith("ENDHDR"))
+            ended = true;
+        else if (line.startsWith("WIDTH "))
+            width = line.mid(6).trimmed().toInt();
+        else if (line.startsWith("HEIGHT "))
+            height = line.mid(7).trimmed().toInt();
+        else if (line.startsWith("DEPTH "))
+            depth = line.mid(6).trimmed().toInt();
+        else if (line.startsWith("MAXVAL "))
+            maxval = line.mid(7).trimmed().toInt();
+    }
+    if (!ended || width <= 0 || height <= 0 || maxval != 255 || (depth != 3 && depth != 4)
+        || qint64(width) * height > 100'000'000)
+        return {};
+    const qsizetype bytes = qsizetype(width) * height * depth;
+    const QByteArray pixels = file.read(bytes);
+    if (pixels.size() != bytes)
+        return {};
+    const QImage::Format format = depth == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888;
+    QImage image(reinterpret_cast<const uchar *>(pixels.constData()), width, height, width * depth, format);
+    if (image.isNull())
+        return {};
+    image = image.copy();
+    if (depth == 4) {
+        bool transparent = false;
+        const uchar *bits = image.constBits();
+        for (qsizetype i = 3, n = image.sizeInBytes(); i < n; i += 4) {
+            if (bits[i] != 255) {
+                transparent = true;
+                break;
+            }
+        }
+        if (!transparent)
+            image = image.convertToFormat(QImage::Format_RGB888);
+    }
+    return image;
+}
+
 // A picture Qt can't read, drawn by ffmpeg at `pixels` on its longest side.
-// ffmpeg writes a PPM: PNG's compression alone made avifdec take 300 ms for
-// a 1920×1050 wallpaper against 80 ms here.
+// It writes a PAM rather than a PNG: PNG's compression alone made avifdec
+// take 300 ms for a 1920×1050 wallpaper against 80 ms here.
 QImage ffmpegPicture(const QString &ffmpeg, const QString &path, int pixels, int patience,
                      const std::function<bool()> &stop) {
     QTemporaryDir scratch;
     if (!scratch.isValid())
         return {};
-    const QString output = scratch.filePath("frame.ppm");
+    const QString output = scratch.filePath("frame.pam");
     // Never larger than the picture itself, and never past what a hostile
     // header claims: 100 megapixels is beyond 8K, and past every camera.
+    // The decoder enforces the same limit before the scale runs.
     const QString scale = QStringLiteral("scale=min(iw\\,%1):min(ih\\,%1):force_original_aspect_ratio=decrease")
                               .arg(qBound(1, pixels, 100'000'000));
     QProcess process;
     process.setStandardInputFile(QProcess::nullDevice());
     process.setStandardOutputFile(QProcess::nullDevice());
     process.setStandardErrorFile(QProcess::nullDevice());
-    if (!run(process, ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
-                               "-vf", scale, "-frames:v", "1", "-f", "image2", "-c:v", "ppm", output},
+    if (!run(process, ffmpeg, {"-nostdin", "-hide_banner", "-loglevel", "error", "-max_pixels", "100000000",
+                               "-i", path, "-vf", scale, "-frames:v", "1", "-pix_fmt", "rgba",
+                               "-f", "image2", "-c:v", "pam", output},
              patience, stop))
         return {};
-    return QImage(output);
+    return pamPicture(output);
 }
 
 } // namespace

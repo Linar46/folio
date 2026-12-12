@@ -289,10 +289,11 @@ ApplicationWindow {
                     if (!item.path)
                         return
                     // Qt reads the common pictures straight from the file;
-                    // one it can't (AVIF) comes through Folio's reader at
-                    // about the size the window shows.
+                    // one it can't (AVIF, HEIC, JPEG XL) comes through
+                    // Folio's reader at its own size, up to 8192, so actual
+                    // size is the picture's own.
                     still.source = previewer.nativeImage !== false ? previewer.url
-                        : Format.sharp(item.path, item.mime, Math.min(4096, Math.max(1024, Math.ceil(Math.max(flick.width, flick.height) * Screen.devicePixelRatio))), item.modified)
+                        : Format.sharp(item.path, item.mime, 8192, item.modified)
                 }
             }
 
